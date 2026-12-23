@@ -1,4 +1,4 @@
-const CACHE_NAME = 'timpla-v2-shell';
+const CACHE_NAME = 'timpla-v3-ringtone';
 const APP_FILES = [
   './',
   './index.html',
