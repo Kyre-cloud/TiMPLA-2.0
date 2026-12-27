@@ -60,7 +60,7 @@ dialog{border:0;padding:0;border-radius:18px;width:min(520px,calc(100% - 28px));
       <section class="panel"><div class="panel-head"><h3>Daily progress</h3><span class="count">TODAY</span></div><div class="progress-wrap"><div class="progress-row"><span>Today's completion</span><span id="progressText">0%</span></div><div class="progress-track"><div class="progress-fill" id="progressFill" style="width:0%"></div></div></div><div class="tip"><strong>✦ Tiny reminder</strong>Big things get done one small task at a time. Start with just one.</div></section>
       <section class="panel"><div class="panel-head"><h3>Ringtone reminders</h3><span class="count">BETA</span></div>
         <div class="alarm-controls">
-          <label class="alarm-row" for="alarmEnabled"><span><strong>Task alarms</strong><br><span class="alarm-note">Play a ringtone at each task's due time</span></span><input id="alarmEnabled" type="checkbox" style="width:20px;height:20px;accent-color:var(--accent)"></label>
+          <label class="alarm-row" for="alarmEnabled"><span><strong>Task alarms</strong><br><span class="alarm-note">Play a ringtone at the task's date and time (keep TiMPLA open)</span></span><input id="alarmEnabled" type="checkbox" style="width:20px;height:20px;accent-color:var(--accent)"></label>
           <div class="alarm-actions"><button class="btn secondary" type="button" id="testAlarmBtn">▶ Test ringtone</button><button class="btn secondary" type="button" id="stopAlarmBtn">■ Stop</button></div>
           <div class="alarm-note" id="alarmStatus" aria-live="polite">Turn on task alarms, then test the sound once.</div>
         </div>
@@ -104,6 +104,7 @@ dialog{border:0;padding:0;border-radius:18px;width:min(520px,calc(100% - 28px));
   let alarmInterval = null;
   let activeAlarmNodes = [];
   let alarmLoopTimer = null;
+  let alarmStarting = false;
 
   async function unlockAudio() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -145,37 +146,53 @@ dialog{border:0;padding:0;border-radius:18px;width:min(520px,calc(100% - 28px));
     $('alarmStatus').textContent = alarmEnabled ? 'Task alarms are on. Waiting for the next scheduled task.' : 'Task alarms are off.';
   }
   async function startAlarm(label = 'Your task is due!') {
-    stopAlarm();
+    if (alarmStarting || alarmLoopTimer) return false;
+    alarmStarting = true;
     $('alarmStatus').textContent = label + ' — starting ringtone…';
-    const started = await playChime();
-    if (!started) {
-      $('alarmStatus').textContent = 'Sound could not start. Open TiMPLA and tap Test ringtone to enable audio.';
-      return;
+    try {
+      const started = await playChime();
+      if (!started) {
+        $('alarmStatus').textContent = 'A task is due, but sound is blocked. Tap Test ringtone, then keep TiMPLA open.';
+        return false;
+      }
+      $('alarmStatus').textContent = label + ' — ringtone is playing. Tap Stop to silence it.';
+      alarmLoopTimer = setInterval(() => { playChime(); }, 1800);
+      return true;
+    } finally {
+      alarmStarting = false;
     }
-    $('alarmStatus').textContent = label + ' — ringtone is playing. Tap Stop to silence it.';
-    alarmLoopTimer = setInterval(() => { playChime(); }, 1800);
   }
-  function checkDueTasks() {
-    if (!alarmEnabled || alarmLoopTimer) return;
+
+  async function checkDueTasks() {
+    if (!alarmEnabled || alarmLoopTimer || alarmStarting) return;
     const now = new Date();
     let fired = {};
     try { fired = JSON.parse(localStorage.getItem(ALARM_FIRED_KEY) || '{}'); } catch (e) {}
-    // Use the full local date/time and a 5-minute catch-up window. This avoids
-    // missing an alarm because a browser timer was delayed by a few seconds.
+    // Read the live task list from storage too, so changes from the current UI are not missed.
+    try {
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+      if (Array.isArray(saved)) tasks = saved;
+    } catch (e) {}
     const dueTask = tasks.find(task => {
-      if (task.completed || !task.dueDate || !task.dueTime) return false;
-      const parts = task.dueDate.split('-').map(Number);
-      const time = task.dueTime.split(':').map(Number);
+      if (!task || task.completed || !task.dueDate || !task.dueTime) return false;
+      const parts = String(task.dueDate).split('-').map(Number);
+      const time = String(task.dueTime).split(':').map(Number);
       if (parts.length !== 3 || time.length < 2 || parts.some(Number.isNaN) || time.some(Number.isNaN)) return false;
       const dueAt = new Date(parts[0], parts[1] - 1, parts[2], time[0], time[1], 0, 0);
-      const dueKey = task.dueDate + 'T' + task.dueTime;
+      if (Number.isNaN(dueAt.getTime())) return false;
+      const dueKey = String(task.dueDate) + 'T' + String(task.dueTime).slice(0, 5);
       const age = now.getTime() - dueAt.getTime();
-      return age >= 0 && age <= 5 * 60 * 1000 && fired[task.id] !== dueKey;
+      return age >= 0 && age <= 10 * 60 * 1000 && fired[task.id] !== dueKey;
     });
     if (!dueTask) return;
-    fired[dueTask.id] = dueTask.dueDate + 'T' + dueTask.dueTime;
-    try { localStorage.setItem(ALARM_FIRED_KEY, JSON.stringify(fired)); } catch (e) {}
-    startAlarm('Due now: ' + dueTask.title);
+    const dueKey = String(dueTask.dueDate) + 'T' + String(dueTask.dueTime).slice(0, 5);
+    // IMPORTANT: only mark the task as fired AFTER the ringtone successfully starts.
+    // Otherwise a blocked AudioContext would permanently consume the reminder.
+    const started = await startAlarm('Due now: ' + dueTask.title);
+    if (started) {
+      fired[dueTask.id] = dueKey;
+      try { localStorage.setItem(ALARM_FIRED_KEY, JSON.stringify(fired)); } catch (e) {}
+    }
   }
 
   function loadTasks() {
@@ -297,7 +314,7 @@ dialog{border:0;padding:0;border-radius:18px;width:min(520px,calc(100% - 28px));
     };
     if (existing) tasks = tasks.map(t => t.id === id ? task : t);
     else tasks.push(task);
-    persist(); render(); dialog.close(); showToast(existing ? 'Task updated!' : 'Task added!');
+    persist(); render(); dialog.close(); showToast(existing ? 'Task updated!' : 'Task added!'); checkDueTasks();
   });
   $('taskList').addEventListener('click', event => {
     const button = event.target.closest('button[data-action]'); if (!button) return;
@@ -342,6 +359,7 @@ dialog{border:0;padding:0;border-radius:18px;width:min(520px,calc(100% - 28px));
       $('alarmStatus').textContent = ready
         ? 'Task alarms are on. Keep TiMPLA open for scheduled ringtone alerts.'
         : 'Task alarms are on, but sound is locked. Tap Test ringtone once to enable it.';
+      $('alarmStatus').textContent = ready ? 'Task alarms are on. Keep this page open; waiting for due tasks.' : 'Task alarms are on, but sound is locked. Tap Test ringtone once.';
       checkDueTasks();
     } else stopAlarm();
   });
